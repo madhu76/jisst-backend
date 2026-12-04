@@ -320,6 +320,9 @@ const isIpAllowedForVolume = (requestIp, allowedIpRanges, volume) => {
     const endNum = parseIpv4ToUint32(range && range.IpRangeEnd);
     if (startNum === null || endNum === null) continue;
     if (ipNum >= startNum && ipNum <= endNum) {
+      if (range.Volumes === undefined || range.Volumes === null) {
+        return true;
+      }
       const volumes = Array.isArray(range.Volumes) ? range.Volumes.map(String) : [];
       if (volumes.includes("*") || volumes.includes(volume)) {
         return true;
