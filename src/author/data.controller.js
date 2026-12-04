@@ -275,7 +275,10 @@ const generateNextArticleItemId = async () => {
 };
 
 const getClientIp = (req) => {
-  const forwarded = req.headers["x-forwarded-for"];
+  const forwarded =
+    req.headers["x-forwarded-for"] ||
+    req.headers["x-vercel-forwarded-for"] ||
+    req.headers["x-real-ip"];
   let ip = "";
   if (typeof forwarded === "string" && forwarded.trim()) {
     ip = forwarded.split(",")[0].trim();
@@ -286,6 +289,10 @@ const getClientIp = (req) => {
   }
   if (ip.startsWith("::ffff:")) {
     ip = ip.slice(7);
+  }
+  // Strip port if formatted as IPv4:port
+  if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(ip)) {
+    ip = ip.split(":")[0];
   }
   return ip;
 };
@@ -429,7 +436,7 @@ const getArticlePdfUrl = async (req, res, next) => {
       return res
         .status(400)
         .send(
-          "Your IP is not allowed. Please login/sign-up with google if you have individual access."
+          `Your IP (${requestIp || "unknown"}) is not allowed. Please login/sign-up with google if you have individual access.`
         );
     }
 
@@ -451,7 +458,9 @@ const getArticlePdfUrl = async (req, res, next) => {
     if (!isEmailInVolumeAllowList(requestEmail, allowedEmails, volume)) {
       return res
         .status(400)
-        .send(`Your IP and ${requestEmail} is not allowed for this volume`);
+        .send(
+          `Your IP (${requestIp || "unknown"}) and ${requestEmail} is not allowed for this volume`
+        );
     }
 
     return res.status(200).type("text/plain").send(article.fileUrl);
