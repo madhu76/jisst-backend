@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const Articlesubmission = require("./articlesubmission");
 const ArticleFileSubmission = require("./articlefilesubmission");
 const cloudinary = require("../utilities/cloudinary");
@@ -255,70 +256,345 @@ const getViewsData = async (req, res, next) => {
   }
 };
 
-const articleSubmissionData = async (req, res, next) => {
-  try {
-    let articleSubmission = new Articlesubmission(req.body);
-    console.log(`data`, articleSubmission);
-    articleSubmission.save((err, result) => {
-      if (err) {
-        console.log(err);
-        res.json({ success: false, msg: "failed to register user" });
-      } else {
-        result.success = true;
-        res.json(result);
+const generateNextArticleItemId = async () => {
+  const docs = await Articlesubmission.find(
+    { item_id: { $exists: true, $ne: null } },
+    "item_id"
+  ).lean();
+  let maxId = 2021001000;
+  for (const doc of docs) {
+    const raw = String(doc.item_id || "").trim();
+    if (/^\d+$/.test(raw)) {
+      const parsed = Number(raw);
+      if (Number.isSafeInteger(parsed) && parsed > maxId) {
+        maxId = parsed;
       }
-    });
+    }
+  }
+  return String(maxId + 1);
+};
+
+const getClientIp = (req) => {
+  const forwarded = req.headers["x-forwarded-for"];
+  let ip = "";
+  if (typeof forwarded === "string" && forwarded.trim()) {
+    ip = forwarded.split(",")[0].trim();
+  } else if (Array.isArray(forwarded) && forwarded.length > 0) {
+    ip = String(forwarded[0]).split(",")[0].trim();
+  } else {
+    ip = (req.socket && req.socket.remoteAddress) || req.ip || "";
+  }
+  if (ip.startsWith("::ffff:")) {
+    ip = ip.slice(7);
+  }
+  return ip;
+};
+
+const parseIpv4ToUint32 = (ip) => {
+  if (!ip || typeof ip !== "string") return null;
+  const parts = ip.trim().split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return null;
+    value = ((value << 8) | octet) >>> 0;
+  }
+  return value;
+};
+
+const isIpAllowedForVolume = (requestIp, allowedIpRanges, volume) => {
+  const ipNum = parseIpv4ToUint32(requestIp);
+  if (ipNum === null || !Array.isArray(allowedIpRanges)) return false;
+
+  for (const range of allowedIpRanges) {
+    const startNum = parseIpv4ToUint32(range && range.IpRangeStart);
+    const endNum = parseIpv4ToUint32(range && range.IpRangeEnd);
+    if (startNum === null || endNum === null) continue;
+    if (ipNum >= startNum && ipNum <= endNum) {
+      const volumes = Array.isArray(range.Volumes) ? range.Volumes.map(String) : [];
+      if (volumes.includes("*") || volumes.includes(volume)) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
+
+const extractOptionalTokenEmail = (req) => {
+  let token = "";
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+    token = authHeader.slice(7).trim();
+  } else if (typeof req.headers.accesstoken === "string" && req.headers.accesstoken.trim()) {
+    token = req.headers.accesstoken.trim();
+  }
+
+  if (!token) {
+    return { hasToken: false, email: null };
+  }
+
+  try {
+    const decoded = jwt.decode(token, { complete: true });
+    const payload = decoded && decoded.payload;
+    if (!payload) {
+      return { hasToken: true, email: null };
+    }
+    const email =
+      payload.email ||
+      (payload.user_metadata && payload.user_metadata.email) ||
+      null;
+    return { hasToken: true, email: email ? String(email).trim() : null };
+  } catch (err) {
+    return { hasToken: true, email: null };
+  }
+};
+
+const isEmailInVolumeAllowList = (requestEmail, allowList, volume) => {
+  if (!requestEmail || !Array.isArray(allowList)) return false;
+  const normalizedEmail = requestEmail.toLowerCase();
+
+  const matchesList = (entry) =>
+    entry &&
+    Array.isArray(entry.EmailIds) &&
+    entry.EmailIds.some((id) => String(id || "").trim().toLowerCase() === normalizedEmail);
+
+  const masterEntry = allowList.find((entry) => String(entry.Volume) === "*");
+  if (matchesList(masterEntry)) {
+    return true;
+  }
+
+  const volumeEntry = allowList.find((entry) => String(entry.Volume) === volume);
+  return matchesList(volumeEntry);
+};
+
+const getPublicViewVolumes = () => {
+  const configured =
+    process.env.PUBLIC_VIEW_VOLUMES !== undefined
+      ? process.env.PUBLIC_VIEW_VOLUMES
+      : process.env.PublicViewVolumes !== undefined
+      ? process.env.PublicViewVolumes
+      : "1,2";
+  if (String(configured).trim().toLowerCase() === "none") {
+    return [];
+  }
+  return Array.from(
+    new Set(
+      String(configured)
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean)
+    )
+  );
+};
+
+const getArticlePdfUrl = async (req, res, next) => {
+  try {
+    const publicViewVolumes = getPublicViewVolumes();
+    if (String((req.query && req.query.accessPolicy) || "") === "true") {
+      return res.status(200).json(publicViewVolumes);
+    }
+
+    const itemId = String((req.query && req.query.item_id) || "").trim();
+    if (!itemId) {
+      return res.status(400).send("item_id query parameter is required.");
+    }
+
+    const article = await Articlesubmission.findOne({ item_id: itemId }).lean();
+    if (!article || !article.fileUrl || !String(article.fileUrl).trim()) {
+      return res.status(404).send("File Not found");
+    }
+
+    const volume = String(article.vol_issue || "").split(".")[0].trim();
+
+    // Open access articles and public view-only volumes (e.g. Volumes 1 & 2) never require IP or email allowlist
+    if (article.isOpenAccess === true || publicViewVolumes.includes(volume)) {
+      return res.status(200).type("text/plain").send(article.fileUrl);
+    }
+
+    const requestIp = getClientIp(req);
+
+    const ipDoc = await mongoose.connection.db
+      .collection("AllowedIpAddresses")
+      .findOne({});
+    const allowedIpRanges = (ipDoc && ipDoc.AllowList) || [];
+
+    if (isIpAllowedForVolume(requestIp, allowedIpRanges, volume)) {
+      return res.status(200).type("text/plain").send(article.fileUrl);
+    }
+
+    const { hasToken, email: requestEmail } = extractOptionalTokenEmail(req);
+    if (!hasToken) {
+      return res
+        .status(400)
+        .send(
+          "Your IP is not allowed. Please login/sign-up with google if you have individual access."
+        );
+    }
+
+    if (!requestEmail) {
+      return res
+        .status(400)
+        .send("Invalid token format. Unable to extract email from token.");
+    }
+
+    const emailDoc =
+      (await mongoose.connection.db
+        .collection("AllowedEmailAddresses")
+        .findOne({ AllowList: { $exists: true } })) ||
+      (await mongoose.connection.db
+        .collection("AllowedEmailAddresses")
+        .findOne({}));
+    const allowedEmails = (emailDoc && emailDoc.AllowList) || [];
+
+    if (!isEmailInVolumeAllowList(requestEmail, allowedEmails, volume)) {
+      return res
+        .status(400)
+        .send(`Your IP and ${requestEmail} is not allowed for this volume`);
+    }
+
+    return res.status(200).type("text/plain").send(article.fileUrl);
   } catch (error) {
+    console.error("Error resolving article PDF URL:", error);
+    telemetry.captureException(error, { tags: { action: "get_article_pdf_url" } });
     res.status(500);
     next(error);
   }
 };
 
+const articleSubmissionData = async (req, res, next) => {
+  try {
+    const email = extractEmailFromToken(req, res);
+    if (res.statusCode === 401) return;
+
+    const isAdmin = await isAdminByEmail(email);
+    if (!isAdmin) {
+      return res
+        .status(403)
+        .json({ success: false, message: "Only admins can upload articles." });
+    }
+
+    const title = String(req.body.title || "").trim();
+    const author = String(req.body.author || "").trim();
+    const volIssue = String(req.body.vol_issue || "").trim();
+    const abstract = String(req.body.abstract || "").trim();
+
+    if (!title || !author || !volIssue || !abstract) {
+      return res.status(400).json({
+        success: false,
+        message: "Title, author, volume/issue, and abstract are required.",
+      });
+    }
+
+    const itemId =
+      req.body.item_id && String(req.body.item_id).trim()
+        ? String(req.body.item_id).trim()
+        : await generateNextArticleItemId();
+
+    const articleSubmission = new Articlesubmission({
+      title,
+      author,
+      aboutAuthor: String(req.body.aboutAuthor || "").trim(),
+      jname: String(req.body.jname || "").trim(),
+      research: String(req.body.research || "Original Research").trim(),
+      keywords: String(req.body.keywords || "").trim(),
+      abstract,
+      receivedDate: String(req.body.receivedDate || "").trim(),
+      citethisArticle: String(req.body.citethisArticle || "").trim(),
+      vol_issue: volIssue,
+      isOpenAccess: Boolean(req.body.isOpenAccess),
+      isTrue: req.body.isTrue !== undefined ? Boolean(req.body.isTrue) : true,
+      item_id: itemId,
+    });
+
+    const saved = await articleSubmission.save();
+    telemetry.track("article_uploaded", {
+      email,
+      articleId: String(saved._id),
+      item_id: saved.item_id,
+      vol_issue: saved.vol_issue,
+      isOpenAccess: saved.isOpenAccess,
+    });
+
+    return res.status(201).json({ ...saved.toObject(), success: true });
+  } catch (error) {
+    console.error("Error saving article submission:", error);
+    telemetry.captureException(error, { tags: { action: "article_submission" } });
+    res.status(500).json({ success: false, message: "Failed to save article." });
+  }
+};
+
 const articleFileSubmission = async (req, res, next) => {
   try {
-    let result;
-    console.log("req.body.formId = ", req.body.formId);
-    if (req.file)
-      result = await cloudinary.uploader.upload(req.file.path, {
-        folder: "Articles",
-      });
-    else console.log(`upload plzzz`);
-    console.log(`result`, result);
-    delete req.body.image;
-    let articlefilesubmission = new ArticleFileSubmission({
-      avatar: result.secure_url,
-      cloudinary_id: result.public_id,
-      ref_id: this.id,
-      formId: req.body.formId,
+    const email = extractEmailFromToken(req, res);
+    if (res.statusCode === 401) return;
+
+    const isAdmin = await isAdminByEmail(email);
+    if (!isAdmin) {
+      return res
+        .status(403)
+        .json({ success: false, message: "Only admins can upload article files." });
+    }
+
+    if (!req.file) {
+      return res
+        .status(400)
+        .json({ success: false, message: "PDF file is required." });
+    }
+
+    const formId = String((req.body && req.body.formId) || "").trim();
+    if (!formId) {
+      return res
+        .status(400)
+        .json({ success: false, message: "formId is required." });
+    }
+
+    const existingArticle = await Articlesubmission.findById(formId);
+    if (!existingArticle) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Article record not found." });
+    }
+
+    const uploadResult = await cloudinary.uploader.upload(req.file.path, {
+      folder: "Articles",
     });
-    console.log(`data` + articlefilesubmission);
-    articlefilesubmission.save(async (err, result) => {
-      if (err) {
-        console.log(err);
-        res.json({ success: false, msg: "failde to uplad file" });
-      } else {
-        const update = {
-          fileId: result._id,
-          fileUrl: result.avatar,
-        };
-        Articlesubmission.findOneAndUpdate(
-          { _id: result.formId },
-          { $set: update },
-          { new: true },
-          (err, doc) => {
-            if (err) {
-              console.log("error error error error", err);
-            } else {
-              console.log(doc.fileId, " ", doc.fileUrl);
-            }
-          }
-        );
-        res.json(result);
-      }
+
+    const articlefilesubmission = new ArticleFileSubmission({
+      filename: req.file.originalname,
+      avatar: uploadResult.secure_url,
+      cloudinary_id: uploadResult.public_id,
+      formId,
+    });
+
+    const savedFile = await articlefilesubmission.save();
+    const updatedArticle = await Articlesubmission.findOneAndUpdate(
+      { _id: formId },
+      {
+        $set: {
+          fileId: String(savedFile._id),
+          fileUrl: savedFile.avatar,
+        },
+      },
+      { new: true }
+    );
+
+    telemetry.track("article_file_uploaded", {
+      email,
+      articleId: formId,
+      item_id: updatedArticle && updatedArticle.item_id,
+    });
+
+    return res.status(200).json({
+      ...savedFile.toObject(),
+      success: true,
+      article: updatedArticle,
     });
   } catch (error) {
-    res.status(500);
-    next(error);
+    console.error("Error uploading article file:", error);
+    telemetry.captureException(error, { tags: { action: "article_file_submission" } });
+    res.status(500).json({ success: false, message: "Failed to upload article PDF." });
   }
 };
 
@@ -823,6 +1099,16 @@ const extractEmailFromToken = (req, res) => {
 
 const newsubmissionData = async (req, res, next) => {
   try {
+    const email = extractEmailFromToken(req, res);
+    if (res.statusCode === 401) return;
+
+    const isAdmin = await isAdminByEmail(email);
+    if (!isAdmin) {
+      return res
+        .status(403)
+        .json({ success: false, message: "Only admins can perform this action." });
+    }
+
     req.body.ref_id = req.userId;
     this.id = req.userId;
     console.log(`ref id` + req.body.ref_id);
@@ -846,6 +1132,16 @@ const newsubmissionData = async (req, res, next) => {
 
 const newfilesubmissionData = async (req, res, next) => {
   try {
+    const email = extractEmailFromToken(req, res);
+    if (res.statusCode === 401) return;
+
+    const isAdmin = await isAdminByEmail(email);
+    if (!isAdmin) {
+      return res
+        .status(403)
+        .json({ success: false, message: "Only admins can perform this action." });
+    }
+
     req.body.ref_id = this.id;
     console.log(`ref id` + req.body.ref_id);
     let result;
@@ -1481,6 +1777,7 @@ module.exports = {
   get,
   articleSubmissionData,
   articleFileSubmission,
+  getArticlePdfUrl,
   getArticlesData,
   getDownloadData,
   getViewsData,

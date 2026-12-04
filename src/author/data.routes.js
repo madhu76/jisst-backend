@@ -26,6 +26,8 @@ router.get(
   controller.getViewsData,
 );
 
+router.get('/articles/pdf-url', controller.getArticlePdfUrl);
+
 router.get('/articles/:id', jsonParser,
  controller.displayArticle);
 

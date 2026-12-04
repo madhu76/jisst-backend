@@ -29,6 +29,16 @@ const articlesubmissionSchema = new mongoose.Schema(
         fileId:{
             type:String
         },
+        fileUrl: {
+            type: String
+        },
+        vol_issue: {
+            type: String
+        },
+        isOpenAccess: {
+            type: Boolean,
+            default: false
+        },
         isTrue: {
             type:Boolean,
             default:false,
