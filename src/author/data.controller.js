@@ -537,6 +537,120 @@ const articleSubmissionData = async (req, res, next) => {
   }
 };
 
+const extractCloudinaryInfoFromUrl = (url) => {
+  if (!url || typeof url !== "string") return null;
+  const match = url.match(
+    /res\.cloudinary\.com\/[^/]+\/(image|raw|video)\/upload\/(?:v\d+\/)?(.+)$/i
+  );
+  if (!match) return null;
+  const resourceType = match[1].toLowerCase();
+  let publicId = decodeURIComponent(match[2].split("?")[0]);
+  if (resourceType === "image") {
+    publicId = publicId.replace(/\.[^/.]+$/, "");
+  }
+  return publicId ? { publicId, resourceType } : null;
+};
+
+const getAdminStatus = async (req, res) => {
+  try {
+    const { hasToken, email } = extractOptionalTokenEmail(req);
+    if (!hasToken || !email) {
+      return res.status(200).json({ isAdmin: false });
+    }
+    const isAdmin = Boolean(await isAdminByEmail(email));
+    return res.status(200).json({ isAdmin });
+  } catch (error) {
+    console.error("Error checking admin status:", error);
+    return res.status(200).json({ isAdmin: false });
+  }
+};
+
+const updateArticle = async (req, res, next) => {
+  try {
+    const email = extractEmailFromToken(req, res);
+    if (res.statusCode === 401) return;
+
+    const isAdmin = await isAdminByEmail(email);
+    if (!isAdmin) {
+      return res
+        .status(403)
+        .json({ success: false, message: "Only admins can edit articles." });
+    }
+
+    const itemId = String((req.params && req.params.id) || "").trim();
+    if (!itemId) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Article item_id is required." });
+    }
+
+    const existing = await Articlesubmission.findOne({ item_id: itemId });
+    if (!existing) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Article not found." });
+    }
+
+    const title = String(req.body.title || "").trim();
+    const author = String(req.body.author || "").trim();
+    const volIssue = String(req.body.vol_issue || "").trim();
+    const abstract = String(req.body.abstract || "").trim();
+
+    if (!title || !author || !volIssue || !abstract) {
+      return res.status(400).json({
+        success: false,
+        message: "Title, author, volume/issue, and abstract are required.",
+      });
+    }
+
+    const updateFields = {
+      title,
+      author,
+      aboutAuthor: String(req.body.aboutAuthor || "").trim(),
+      jname: String(req.body.jname || "").trim(),
+      research: String(req.body.research || existing.research || "Original Research").trim(),
+      keywords: String(req.body.keywords || "").trim(),
+      abstract,
+      receivedDate: String(req.body.receivedDate || "").trim(),
+      citethisArticle: String(req.body.citethisArticle || "").trim(),
+      vol_issue: volIssue,
+      isOpenAccess: Boolean(req.body.isOpenAccess),
+    };
+
+    if (req.body.isTrue !== undefined) {
+      updateFields.isTrue = Boolean(req.body.isTrue);
+    }
+
+    const updated = await Articlesubmission.findOneAndUpdate(
+      { _id: existing._id },
+      { $set: updateFields },
+      { new: true }
+    );
+
+    const sanitized =
+      updated && typeof updated.toObject === "function"
+        ? updated.toObject()
+        : { ...(updated || {}) };
+    delete sanitized.fileUrl;
+
+    telemetry.track("article_updated", {
+      email,
+      articleId: String(existing._id),
+      item_id: itemId,
+      vol_issue: volIssue,
+      isOpenAccess: updateFields.isOpenAccess,
+    });
+
+    return res.status(200).json({ success: true, article: sanitized });
+  } catch (error) {
+    console.error("Error updating article:", error);
+    telemetry.captureException(error, { tags: { action: "article_updated" } });
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to update article." });
+  }
+};
+
 const articleFileSubmission = async (req, res, next) => {
   try {
     const email = extractEmailFromToken(req, res);
@@ -569,10 +683,34 @@ const articleFileSubmission = async (req, res, next) => {
         .json({ success: false, message: "Article record not found." });
     }
 
+    // Capture old PDF reference before replacing it in the database
+    const oldFileId = existingArticle.fileId || null;
+    const oldFileUrl = existingArticle.fileUrl || null;
+    let oldCloudinaryInfo = null;
+    if (oldFileId) {
+      try {
+        const oldFileDoc = await ArticleFileSubmission.findById(oldFileId);
+        if (oldFileDoc && oldFileDoc.cloudinary_id) {
+          const urlInfo = extractCloudinaryInfoFromUrl(oldFileDoc.avatar || oldFileUrl);
+          oldCloudinaryInfo = {
+            publicId: oldFileDoc.cloudinary_id,
+            resourceType: (urlInfo && urlInfo.resourceType) || "image",
+          };
+        }
+      } catch (lookupErr) {
+        console.warn("Could not look up previous ArticleFileSubmission:", lookupErr);
+      }
+    }
+    if (!oldCloudinaryInfo && oldFileUrl) {
+      oldCloudinaryInfo = extractCloudinaryInfoFromUrl(oldFileUrl);
+    }
+
+    // 1. Upload new PDF to Cloudinary
     const uploadResult = await cloudinary.uploader.upload(req.file.path, {
       folder: "Articles",
     });
 
+    // 2. Save new file record and update article in MongoDB with new URL
     const articlefilesubmission = new ArticleFileSubmission({
       filename: req.file.originalname,
       avatar: uploadResult.secure_url,
@@ -592,16 +730,64 @@ const articleFileSubmission = async (req, res, next) => {
       { new: true }
     );
 
+    // 3. Only after DB is updated, delete the old PDF from Cloudinary
+    let oldPdfDeleted = false;
+    if (
+      oldCloudinaryInfo &&
+      oldCloudinaryInfo.publicId &&
+      oldCloudinaryInfo.publicId !== uploadResult.public_id
+    ) {
+      try {
+        let destroyRes = await cloudinary.uploader.destroy(
+          oldCloudinaryInfo.publicId,
+          { resource_type: oldCloudinaryInfo.resourceType || "image" }
+        );
+        if (
+          destroyRes &&
+          destroyRes.result === "not found" &&
+          (oldCloudinaryInfo.resourceType || "image") === "image"
+        ) {
+          destroyRes = await cloudinary.uploader.destroy(
+            oldCloudinaryInfo.publicId,
+            { resource_type: "raw" }
+          );
+        }
+        oldPdfDeleted = Boolean(destroyRes && destroyRes.result === "ok");
+      } catch (destroyErr) {
+        console.error("Failed to delete previous PDF from Cloudinary:", destroyErr);
+        telemetry.captureException(destroyErr, {
+          tags: { action: "delete_old_article_pdf" },
+        });
+      }
+    }
+
+    if (oldFileId && String(oldFileId) !== String(savedFile._id)) {
+      try {
+        await ArticleFileSubmission.findByIdAndDelete(oldFileId);
+      } catch (deleteDocErr) {
+        console.warn("Failed to remove old ArticleFileSubmission record:", deleteDocErr);
+      }
+    }
+
+    const sanitizedArticle =
+      updatedArticle && typeof updatedArticle.toObject === "function"
+        ? updatedArticle.toObject()
+        : { ...(updatedArticle || {}) };
+    delete sanitizedArticle.fileUrl;
+
     telemetry.track("article_file_uploaded", {
       email,
       articleId: formId,
-      item_id: updatedArticle && updatedArticle.item_id,
+      item_id: sanitizedArticle && sanitizedArticle.item_id,
+      replacedOldPdf: Boolean(oldCloudinaryInfo),
+      oldPdfDeleted,
     });
 
     return res.status(200).json({
       ...savedFile.toObject(),
       success: true,
-      article: updatedArticle,
+      oldPdfDeleted,
+      article: sanitizedArticle,
     });
   } catch (error) {
     console.error("Error uploading article file:", error);
@@ -1787,7 +1973,9 @@ const updateReviewers = async (req, res) => {
 
 module.exports = {
   get,
+  getAdminStatus,
   articleSubmissionData,
+  updateArticle,
   articleFileSubmission,
   getArticlePdfUrl,
   getArticlesData,

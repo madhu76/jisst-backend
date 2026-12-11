@@ -26,10 +26,15 @@ router.get(
   controller.getViewsData,
 );
 
+router.get('/admin-status', controller.getAdminStatus);
+
 router.get('/articles/pdf-url', controller.getArticlePdfUrl);
 
 router.get('/articles/:id', jsonParser,
  controller.displayArticle);
+
+router.patch('/articles/:id', jsonParser,
+ controller.updateArticle);
 
 router.get('/downloads/:id',jsonParser, controller.downloadArticle);
 
