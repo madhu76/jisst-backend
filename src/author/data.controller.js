@@ -418,8 +418,12 @@ const getArticlePdfUrl = async (req, res, next) => {
 
     const volume = String(article.vol_issue || "").split(".")[0].trim();
 
-    // Open access articles and public view-only volumes (e.g. Volumes 1 & 2) never require IP or email allowlist
-    if (article.isOpenAccess === true || publicViewVolumes.includes(volume)) {
+    const isDownloadRequest = String((req.query && req.query.download) || "").toLowerCase() === "true";
+
+    // Public view-only volumes (e.g. Volumes 1 & 2) never require IP or email allowlist.
+    // Open access articles allow public viewing for all, while explicit download requests
+    // still follow the same IP / subscriber email allowlist check as other volumes.
+    if (publicViewVolumes.includes(volume) || (article.isOpenAccess === true && !isDownloadRequest)) {
       return res.status(200).type("text/plain").send(article.fileUrl);
     }
 
